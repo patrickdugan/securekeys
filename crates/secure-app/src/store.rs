@@ -36,6 +36,8 @@ struct CREDENTIALW {
 
 const CRED_TYPE_GENERIC: u32 = 1;
 const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+const CRED_MAX_CREDENTIAL_BLOB_SIZE: usize = 5 * 512;
+const MAX_SECRET_NAME_LEN: usize = 128;
 const CF_UNICODETEXT: u32 = 13;
 const GMEM_MOVEABLE: u32 = 0x0002;
 
@@ -64,10 +66,33 @@ extern "system" {
 }
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+pub fn validate_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > MAX_SECRET_NAME_LEN {
+        return Err("secret name must be 1..=128 bytes");
+    }
+    if name.contains("..") {
+        return Err("secret name must not contain '..'");
+    }
+    for c in name.chars() {
+        if c.is_control() || matches!(c, '\0' | '/' | '\\' | '*' | '?') {
+            return Err("secret name contains forbidden characters");
+        }
+    }
+    Ok(())
+}
+
 fn target_of(name: &str) -> String { format!("SecureKeys/{name}") }
 
 /// Write raw secret bytes to the vault under SecureKeys/<name>. Returns success.
 pub fn write(name: &str, data: &[u8]) -> bool {
+    if validate_name(name).is_err() || data.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE {
+        return false;
+    }
+    let blob_len = match u32::try_from(data.len()) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
     let mut tn = wide(&target_of(name));
     let mut blob = data.to_vec();
     let cred = CREDENTIALW {
@@ -76,8 +101,8 @@ pub fn write(name: &str, data: &[u8]) -> bool {
         TargetName: tn.as_mut_ptr(),
         Comment: null_mut(),
         LastWritten: FILETIME { low: 0, high: 0 },
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
+        CredentialBlobSize: blob_len,
+        CredentialBlob: if blob.is_empty() { null_mut() } else { blob.as_mut_ptr() },
         Persist: CRED_PERSIST_LOCAL_MACHINE,
         AttributeCount: 0,
         Attributes: null_mut(),
@@ -85,12 +110,15 @@ pub fn write(name: &str, data: &[u8]) -> bool {
         UserName: null_mut(),
     };
     let ok = unsafe { CredWriteW(&cred, 0) != 0 };
-    for b in blob.iter_mut() { *b = 0; } // wipe our copy
+    crate::wipe::zeroize_vec_u8(&mut blob);
     ok
 }
 
 /// Read secret bytes from the vault. Returns None if absent.
 pub fn read(name: &str) -> Option<Vec<u8>> {
+    if validate_name(name).is_err() {
+        return None;
+    }
     let tn = wide(&target_of(name));
     let mut p: *mut CREDENTIALW = null_mut();
     unsafe {
@@ -98,49 +126,83 @@ pub fn read(name: &str) -> Option<Vec<u8>> {
             return None;
         }
         let c = &*p;
-        let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+        let bytes = if c.CredentialBlobSize == 0 || c.CredentialBlob.is_null() {
+            Vec::new()
+        } else {
+            let len = c.CredentialBlobSize as usize;
+            let copied = std::slice::from_raw_parts(c.CredentialBlob, len).to_vec();
+            crate::wipe::zeroize_bytes(std::slice::from_raw_parts_mut(c.CredentialBlob, len));
+            copied
+        };
         CredFree(p as *mut c_void);
         Some(bytes)
     }
 }
 
 pub fn delete(name: &str) -> bool {
+    if validate_name(name).is_err() {
+        return false;
+    }
     let tn = wide(&target_of(name));
     unsafe { CredDeleteW(tn.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 }
 }
 
 fn copy_to_clipboard(s: &str) -> bool {
     let mut data: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = data.len() * 2;
+    let bytes = match data.len().checked_mul(2) {
+        Some(b) => b,
+        None => {
+            crate::wipe::zeroize_vec_u16(&mut data);
+            return false;
+        }
+    };
     unsafe {
         let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if mem == 0 { return false; }
+        if mem == 0 {
+            crate::wipe::zeroize_vec_u16(&mut data);
+            return false;
+        }
         let p = GlobalLock(mem) as *mut u16;
-        if p.is_null() { GlobalFree(mem); return false; }
+        if p.is_null() {
+            GlobalFree(mem);
+            crate::wipe::zeroize_vec_u16(&mut data);
+            return false;
+        }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         GlobalUnlock(mem);
         let ok = if OpenClipboard(0) != 0 {
             EmptyClipboard();
             let set = SetClipboardData(CF_UNICODETEXT, mem) != 0;
+            if set {
+                crate::wipe::set_clipboard_privacy_markers();
+            }
             CloseClipboard();
-            if !set { GlobalFree(mem); }
+            if !set {
+                crate::wipe::wipe_and_free_hglobal(mem, bytes);
+            }
             set
         } else {
-            GlobalFree(mem);
+            crate::wipe::wipe_and_free_hglobal(mem, bytes);
             false
         };
-        for x in data.iter_mut() { *x = 0; }
+        crate::wipe::zeroize_vec_u16(&mut data);
         ok
     }
 }
 
 pub fn run_get(name: &str) -> i32 {
+    if let Err(msg) = validate_name(name) {
+        eprintln!("invalid secret name: {msg}");
+        return 2;
+    }
     match read(name) {
-        Some(bytes) => {
-            let s = String::from_utf8_lossy(&bytes).to_string();
+        Some(mut bytes) => {
+            let mut s = String::from_utf8_lossy(&bytes).into_owned();
+            crate::wipe::zeroize_vec_u8(&mut bytes);
             let ok = copy_to_clipboard(&s);
+            crate::wipe::zeroize_string(&mut s);
             println!("'{name}': {}", if ok {
-                "copied to clipboard — paste now (CLI get does not auto-wipe; clear it after use)"
+                "copied to clipboard (excluded from history/cloud; CLI get does not auto-wipe — clear it after use)"
             } else {
                 "FAILED to set clipboard"
             });
@@ -151,6 +213,10 @@ pub fn run_get(name: &str) -> i32 {
 }
 
 pub fn run_forget(name: &str) -> i32 {
+    if let Err(msg) = validate_name(name) {
+        eprintln!("invalid secret name: {msg}");
+        return 2;
+    }
     if delete(name) { println!("deleted '{name}'."); 0 }
     else { println!("'{name}' not found."); 1 }
 }
@@ -166,9 +232,20 @@ pub fn run_list() -> i32 {
             println!("enumerate failed (err {e})");
             return 1;
         }
+        if arr.is_null() {
+            println!("no SecureKeys secrets stored.");
+            return 0;
+        }
         println!("stored SecureKeys secrets ({count}):");
         for i in 0..count as isize {
-            let c = &**arr.offset(i);
+            let entry = *arr.offset(i);
+            if entry.is_null() {
+                continue;
+            }
+            let c = &*entry;
+            if c.TargetName.is_null() {
+                continue;
+            }
             let mut len = 0;
             while *c.TargetName.add(len) != 0 { len += 1; }
             let name = String::from_utf16_lossy(std::slice::from_raw_parts(c.TargetName, len));
@@ -184,7 +261,11 @@ pub fn run_credtest() -> i32 {
     let name = "__credtest__";
     let secret = "vault-round-trip-世界-7788";
     let wrote = write(name, secret.as_bytes());
-    let got = read(name).map(|b| String::from_utf8_lossy(&b).to_string());
+    let got = read(name).map(|mut b| {
+        let s = String::from_utf8_lossy(&b).into_owned();
+        crate::wipe::zeroize_vec_u8(&mut b);
+        s
+    });
     let deleted = delete(name);
     let gone = read(name).is_none();
     println!("Windows Credential Manager round-trip:");
@@ -194,4 +275,26 @@ pub fn run_credtest() -> i32 {
     let pass = wrote && got.as_deref() == Some(secret) && deleted && gone;
     println!("RESULT: {}", if pass { "PASS" } else { "FAIL" });
     if pass { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_name_validation_rejects_injection_and_wildcards() {
+        assert!(validate_name("github-token").is_ok());
+        assert!(validate_name("wallet.seed_1").is_ok());
+        assert!(validate_name("").is_err());
+        assert!(validate_name(&"a".repeat(MAX_SECRET_NAME_LEN + 1)).is_err());
+        assert!(validate_name("bad\0name").is_err());
+        assert!(validate_name("bad*").is_err());
+        assert!(validate_name("bad?").is_err());
+        assert!(validate_name("../other").is_err());
+        assert!(validate_name("a/b").is_err());
+        assert!(validate_name("a\\b").is_err());
+        assert!(validate_name("bad\nname").is_err());
+        assert!(!write("bad*", b"secret"));
+        assert!(!write("oversize", &vec![b'x'; CRED_MAX_CREDENTIAL_BLOB_SIZE + 1]));
+    }
 }

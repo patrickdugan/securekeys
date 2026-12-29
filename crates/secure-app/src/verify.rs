@@ -41,10 +41,11 @@ struct WINTRUST_DATA {
 }
 
 const WTD_UI_NONE: u32 = 2;
-const WTD_REVOKE_NONE: u32 = 0;
+const WTD_REVOKE_WHOLECHAIN: u32 = 1;
 const WTD_CHOICE_FILE: u32 = 1;
 const WTD_STATEACTION_VERIFY: u32 = 1;
 const WTD_STATEACTION_CLOSE: u32 = 2;
+const WTD_REVOCATION_CHECK_CHAIN: u32 = 0x0000_0040;
 const WTD_SAFER_FLAG: u32 = 0x100;
 
 // WINTRUST_ACTION_GENERIC_VERIFY_V2
@@ -69,11 +70,45 @@ fn describe(hr: i32) -> &'static str {
         0x800B0101 => "certificate expired (CERT_E_EXPIRED)",
         0x80096010 => "bad digest — file was modified (TRUST_E_BAD_DIGEST)",
         0x800B010A => "no chain to a trusted root (CERT_E_CHAINING)",
+        0x80092012 => "revocation check unavailable (CRYPT_E_NO_REVOCATION_CHECK)",
+        0x80092013 => "revocation server offline (CRYPT_E_REVOCATION_OFFLINE)",
         _ => "not trusted",
     }
 }
 
+pub fn validate_verify_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("empty file path");
+    }
+    if path.contains('\0') {
+        return Err("file path contains embedded NUL byte");
+    }
+    Ok(())
+}
+
+fn build_wintrust_data(file: *mut WINTRUST_FILE_INFO) -> WINTRUST_DATA {
+    WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        pPolicyCallbackData: null_mut(),
+        pSIPClientData: null_mut(),
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        pFile: file,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        hWVTStateData: 0,
+        pwszURLReference: null_mut(),
+        dwProvFlags: WTD_SAFER_FLAG | WTD_REVOCATION_CHECK_CHAIN,
+        dwUIContext: 0,
+        pSignatureSettings: null_mut(),
+    }
+}
+
 pub fn run_verify(path: &str) -> i32 {
+    if let Err(msg) = validate_verify_path(path) {
+        eprintln!("Authenticode check rejected: {msg}");
+        return 1;
+    }
     let wpath = wide(path);
     let mut file = WINTRUST_FILE_INFO {
         cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -81,21 +116,7 @@ pub fn run_verify(path: &str) -> i32 {
         hFile: 0,
         pgKnownSubject: null_mut(),
     };
-    let mut wtd = WINTRUST_DATA {
-        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-        pPolicyCallbackData: null_mut(),
-        pSIPClientData: null_mut(),
-        dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
-        dwUnionChoice: WTD_CHOICE_FILE,
-        pFile: &mut file,
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        hWVTStateData: 0,
-        pwszURLReference: null_mut(),
-        dwProvFlags: WTD_SAFER_FLAG,
-        dwUIContext: 0,
-        pSignatureSettings: null_mut(),
-    };
+    let mut wtd = build_wintrust_data(&mut file);
     unsafe {
         let hr = WinVerifyTrust(0, &ACTION, &mut wtd as *mut _ as *mut c_void);
         println!("Authenticode check: {path}");
@@ -104,5 +125,25 @@ pub fn run_verify(path: &str) -> i32 {
         wtd.dwStateAction = WTD_STATEACTION_CLOSE;
         WinVerifyTrust(0, &ACTION, &mut wtd as *mut _ as *mut c_void);
         if hr == 0 { 0 } else { 1 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wintrust_enables_whole_chain_revocation_checks() {
+        let wtd = build_wintrust_data(null_mut());
+        assert_eq!(wtd.fdwRevocationChecks, WTD_REVOKE_WHOLECHAIN);
+        assert_ne!(wtd.dwProvFlags & WTD_REVOCATION_CHECK_CHAIN, 0);
+        assert_ne!(wtd.dwProvFlags & WTD_SAFER_FLAG, 0);
+    }
+
+    #[test]
+    fn verify_path_rejects_empty_and_nul() {
+        assert!(validate_verify_path("").is_err());
+        assert!(validate_verify_path("good.exe\0bad.exe").is_err());
+        assert!(validate_verify_path("C:\\Windows\\System32\\notepad.exe").is_ok());
     }
 }

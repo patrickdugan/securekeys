@@ -103,9 +103,11 @@ extern "system" {
     fn WebAuthNFreeAssertion(p: *mut Assertion);
     fn WebAuthNGetErrorName(hr: i32) -> *const u16;
 }
-#[link(name = "advapi32")]
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+#[link(name = "bcrypt")]
 extern "system" {
-    fn SystemFunction036(buf: *mut u8, len: u32) -> u8; // RtlGenRandom
+    fn BCryptGenRandom(alg: *mut c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
 }
 #[link(name = "user32")]
 extern "system" {
@@ -122,10 +124,20 @@ extern "system" {
 
 fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 
-fn rand_bytes(n: usize) -> Vec<u8> {
+fn rand_bytes(n: usize) -> Result<Vec<u8>, i32> {
+    let len = u32::try_from(n).map_err(|_| -1)?;
     let mut v = vec![0u8; n];
-    unsafe { SystemFunction036(v.as_mut_ptr(), n as u32); }
-    v
+    if len == 0 {
+        return Ok(v);
+    }
+    let status = unsafe {
+        BCryptGenRandom(null_mut(), v.as_mut_ptr(), len, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    };
+    if status != 0 {
+        crate::wipe::zeroize_vec_u8(&mut v);
+        return Err(status);
+    }
+    Ok(v)
 }
 
 fn b64url(data: &[u8]) -> String {
@@ -188,8 +200,23 @@ pub fn run_demo() -> i32 {
         let cred_type = w("public-key");
         let hash = w("SHA-256");
 
-        let challenge = rand_bytes(32);
-        let mut user_id = rand_bytes(16);
+        let mut challenge = match rand_bytes(32) {
+            Ok(b) => b,
+            Err(status) => {
+                eprintln!("  OS CSPRNG failed (NTSTATUS=0x{:08X})", status as u32);
+                DestroyWindow(hwnd);
+                return 1;
+            }
+        };
+        let mut user_id = match rand_bytes(16) {
+            Ok(b) => b,
+            Err(status) => {
+                crate::wipe::zeroize_vec_u8(&mut challenge);
+                eprintln!("  OS CSPRNG failed (NTSTATUS=0x{:08X})", status as u32);
+                DestroyWindow(hwnd);
+                return 1;
+            }
+        };
 
         let create_json = format!(
             "{{\"type\":\"webauthn.create\",\"challenge\":\"{}\",\"origin\":\"https://securekeys.local\",\"crossOrigin\":false}}",
@@ -224,11 +251,21 @@ pub fn run_demo() -> i32 {
         let hr = WebAuthNAuthenticatorMakeCredential(hwnd, &rp, &user, &coses, &cd, &opts, &mut att);
         if hr != 0 || att.is_null() {
             println!("  MakeCredential FAILED: {}", err_name(hr));
+            crate::wipe::zeroize_vec_u8(&mut challenge);
+            crate::wipe::zeroize_vec_u8(&mut user_id);
             DestroyWindow(hwnd);
             return 1;
         }
         let cred_id = {
             let a = &*att;
+            if a.pbCredentialId.is_null() || a.cbCredentialId == 0 {
+                WebAuthNFreeCredentialAttestation(att);
+                crate::wipe::zeroize_vec_u8(&mut challenge);
+                crate::wipe::zeroize_vec_u8(&mut user_id);
+                DestroyWindow(hwnd);
+                println!("  MakeCredential returned an empty credential ID");
+                return 1;
+            }
             std::slice::from_raw_parts(a.pbCredentialId, a.cbCredentialId as usize).to_vec()
         };
         println!("  credential created: id = {} bytes, prefix {}",
@@ -238,7 +275,16 @@ pub fn run_demo() -> i32 {
 
         // [2/2] GetAssertion with that credential
         println!("  [2/2] GetAssertion — authenticate with the new credential");
-        let get_challenge = rand_bytes(32);
+        let mut get_challenge = match rand_bytes(32) {
+            Ok(b) => b,
+            Err(status) => {
+                crate::wipe::zeroize_vec_u8(&mut challenge);
+                crate::wipe::zeroize_vec_u8(&mut user_id);
+                eprintln!("  OS CSPRNG failed (NTSTATUS=0x{:08X})", status as u32);
+                DestroyWindow(hwnd);
+                return 1;
+            }
+        };
         let get_json = format!(
             "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"https://securekeys.local\",\"crossOrigin\":false}}",
             b64url(&get_challenge));
@@ -272,9 +318,35 @@ pub fn run_demo() -> i32 {
             false
         };
 
-        for b in user_id.iter_mut() { *b = 0; }
+        crate::wipe::zeroize_vec_u8(&mut challenge);
+        crate::wipe::zeroize_vec_u8(&mut get_challenge);
+        crate::wipe::zeroize_vec_u8(&mut user_id);
         DestroyWindow(hwnd);
         println!("\nRESULT: {}", if ok { "PASS — passkey created and used, no typed secret involved." } else { "FAIL" });
         if ok { 0 } else { 1 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_csprng_produces_distinct_nonzero_entropy() {
+        let a = rand_bytes(32).expect("BCryptGenRandom must succeed");
+        let b = rand_bytes(32).expect("BCryptGenRandom must succeed");
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert!(a.iter().any(|&x| x != 0));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn b64url_matches_rfc4648_vectors() {
+        assert_eq!(b64url(b""), "");
+        assert_eq!(b64url(b"f"), "Zg");
+        assert_eq!(b64url(b"fo"), "Zm8");
+        assert_eq!(b64url(b"foo"), "Zm9v");
+        assert_eq!(b64url(&[0xfb, 0xff]), "-_8");
     }
 }

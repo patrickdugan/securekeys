@@ -177,12 +177,21 @@ fn magenta_fraction(bgra: &[u8]) -> f64 {
 }
 
 fn write_bmp(path: &str, w: i32, h: i32, bgra: &[u8]) {
-    let row = (w * 3 + 3) & !3;
-    let img = (row * h) as usize;
-    let file = 54 + img;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    let Some(min_bytes) = wu.checked_mul(hu).and_then(|p| p.checked_mul(4)) else { return; };
+    if bgra.len() < min_bytes {
+        return;
+    }
+    let Some(row) = wu.checked_mul(3).and_then(|r| r.checked_add(3)).map(|r| r & !3) else { return; };
+    let Some(img) = row.checked_mul(hu) else { return; };
+    let Some(file) = img.checked_add(54) else { return; };
+    let (Ok(file_u32), Ok(img_u32)) = (u32::try_from(file), u32::try_from(img)) else { return; };
     let mut o = Vec::with_capacity(file);
     o.extend_from_slice(b"BM");
-    o.extend_from_slice(&(file as u32).to_le_bytes());
+    o.extend_from_slice(&file_u32.to_le_bytes());
     o.extend_from_slice(&0u32.to_le_bytes());
     o.extend_from_slice(&54u32.to_le_bytes());
     o.extend_from_slice(&40u32.to_le_bytes());
@@ -191,15 +200,15 @@ fn write_bmp(path: &str, w: i32, h: i32, bgra: &[u8]) {
     o.extend_from_slice(&1u16.to_le_bytes());
     o.extend_from_slice(&24u16.to_le_bytes());
     o.extend_from_slice(&0u32.to_le_bytes());
-    o.extend_from_slice(&(img as u32).to_le_bytes());
+    o.extend_from_slice(&img_u32.to_le_bytes());
     o.extend_from_slice(&2835i32.to_le_bytes());
     o.extend_from_slice(&2835i32.to_le_bytes());
     o.extend_from_slice(&0u32.to_le_bytes());
     o.extend_from_slice(&0u32.to_le_bytes());
-    for y in (0..h).rev() {
-        let mut written = 0;
-        for x in 0..w as usize {
-            let p = (y * w * 4) as usize + x * 4;
+    for y in (0..hu).rev() {
+        let mut written = 0usize;
+        for x in 0..wu {
+            let p = (y * wu + x) * 4;
             o.push(bgra[p]); o.push(bgra[p + 1]); o.push(bgra[p + 2]);
             written += 3;
         }
@@ -278,19 +287,30 @@ fn capture_wgc(
 
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe { ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-    let mut out = vec![0u8; (w * h * 4) as usize];
-    unsafe {
-        let src = mapped.pData as *const u8;
-        let pitch = mapped.RowPitch as usize;
-        for y in 0..h as usize {
-            std::ptr::copy_nonoverlapping(
-                src.add(y * pitch),
-                out.as_mut_ptr().add(y * (w as usize) * 4),
-                (w as usize) * 4,
-            );
+    let mut out = Vec::new();
+    let row_bytes = (w.max(0) as usize).checked_mul(4);
+    let total_bytes = row_bytes
+        .and_then(|r| r.checked_mul(h.max(0) as usize))
+        .filter(|&n| n <= 256 * 1024 * 1024);
+    if w > 0 && h > 0 && !mapped.pData.is_null() {
+        if let (Some(row_bytes), Some(total_bytes)) = (row_bytes, total_bytes) {
+            let pitch = mapped.RowPitch as usize;
+            if pitch >= row_bytes {
+                out.resize(total_bytes, 0);
+                unsafe {
+                    let src = mapped.pData as *const u8;
+                    for y in 0..h as usize {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(y * pitch),
+                            out.as_mut_ptr().add(y * row_bytes),
+                            row_bytes,
+                        );
+                    }
+                }
+            }
         }
-        ctx.Unmap(&staging, 0);
     }
+    unsafe { ctx.Unmap(&staging, 0); }
 
     let _ = frame.Close();
     let _ = session.Close();

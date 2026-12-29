@@ -27,11 +27,12 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 mod passkey;
 mod verify;
 mod store;
+mod wipe;
 
 // ---------------- types ----------------
 type HWND = isize;
@@ -118,6 +119,8 @@ const MOD_NOREPEAT: u32 = 0x4000;
 const HOTKEY_ID: i32 = 1;
 const TIMER_CLIP: usize = 1;
 const CLIP_CLEAR_MS: u32 = 20_000;
+const CLIP_RETRY_MS: u32 = 1_000;
+const MAX_SECRET_LEN: usize = 256;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_GETTEXT: u32 = 0x000D;
 const VK_BACK: i32 = 0x08;
@@ -173,7 +176,10 @@ extern "system" {
     fn EmptyClipboard() -> BOOL;
     fn SetClipboardData(format: u32, mem: isize) -> isize;
     fn CloseClipboard() -> BOOL;
+    fn GetClipboardSequenceNumber() -> u32;
     fn GetForegroundWindow() -> HWND;
+    fn IsWindow(h: HWND) -> BOOL;
+    fn GetWindowThreadProcessId(h: HWND, pid: *mut u32) -> u32;
     fn GetKeyState(vk: i32) -> i16;
     fn SendInput(n: u32, inputs: *const INPUT, cbsize: i32) -> u32;
     fn SendMessageW(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
@@ -209,11 +215,42 @@ extern "system" {
 }
 
 // ---------------- shared state ----------------
-struct State { secret: Vec<u16>, status: String, prior: HWND }
-static STATE: Mutex<State> = Mutex::new(State { secret: Vec::new(), status: String::new(), prior: 0 });
+struct State {
+    secret: Vec<u16>,
+    status: String,
+    prior: HWND,
+    prior_pid: u32,
+    capture_excluded: bool,
+    clip_seq: Option<u32>,
+}
+static STATE: Mutex<State> = Mutex::new(State {
+    secret: Vec::new(),
+    status: String::new(),
+    prior: 0,
+    prior_pid: 0,
+    capture_excluded: false,
+    clip_seq: None,
+});
 // When set, Enter stores the secret into the Windows Credential Manager under
 // this name instead of copying to the clipboard (the `store <name>` command).
 static STORE_TARGET: Mutex<Option<String>> = Mutex::new(None);
+
+fn lock_state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_store_target() -> MutexGuard<'static, Option<String>> {
+    STORE_TARGET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe fn window_pid(h: HWND) -> u32 {
+    if h == 0 {
+        return 0;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, &mut pid);
+    pid
+}
 
 fn key_unicode(scan: u16, up: bool) -> INPUT {
     INPUT {
@@ -233,8 +270,23 @@ fn key_unicode(scan: u16, up: bool) -> INPUT {
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 
 fn zeroize(v: &mut Vec<u16>) {
-    for x in v.iter_mut() { *x = 0; }
-    v.clear();
+    wipe::zeroize_vec_u16(v);
+}
+
+fn is_printable_secret_char(c: u16) -> bool {
+    c >= 0x20 && c != 0x7F
+}
+
+fn push_secret_char(st: &mut State, c: u16) -> bool {
+    if !st.capture_excluded || !is_printable_secret_char(c) || st.secret.len() >= MAX_SECRET_LEN {
+        return false;
+    }
+    if st.secret.capacity() < MAX_SECRET_LEN {
+        st.secret.reserve_exact(MAX_SECRET_LEN - st.secret.len());
+    }
+    st.secret.push(c);
+    st.status.clear();
+    true
 }
 
 // colors (COLORREF = 0x00BBGGRR)
@@ -253,12 +305,15 @@ unsafe extern "system" fn secure_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
                     else { confirm(h); }
                 }
                 VK_ESCAPE => {
-                    { let mut st = STATE.lock().unwrap(); zeroize(&mut st.secret); st.status = "Cleared.".into(); }
-                    if STORE_TARGET.lock().unwrap().is_some() { DestroyWindow(h); } else { ShowWindow(h, SW_HIDE); }
+                    { let mut st = lock_state(); zeroize(&mut st.secret); st.status = "Cleared.".into(); }
+                    if lock_store_target().is_some() { DestroyWindow(h); } else { ShowWindow(h, SW_HIDE); }
                 }
                 VK_BACK => {
-                    let mut st = STATE.lock().unwrap();
-                    if let Some(x) = st.secret.last_mut() { *x = 0; }
+                    let mut st = lock_state();
+                    if let Some(x) = st.secret.last_mut() {
+                        std::ptr::write_volatile(x, 0);
+                        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                    }
                     st.secret.pop();
                 }
                 _ => return DefWindowProcW(h, msg, w, l),
@@ -268,27 +323,41 @@ unsafe extern "system" fn secure_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_CHAR => {
             let c = w as u16;
-            if c >= 0x20 {
-                { let mut st = STATE.lock().unwrap();
-                  if st.secret.len() < 256 { st.secret.push(c); st.status.clear(); } }
+            let changed = {
+                let mut st = lock_state();
+                push_secret_char(&mut st, c)
+            };
+            if changed {
                 InvalidateRect(h, null_mut(), 1);
             }
             0
         }
         WM_TIMER => {
             if w == TIMER_CLIP {
-                clear_clipboard(h);
-                KillTimer(h, TIMER_CLIP);
-                let mut st = STATE.lock().unwrap();
-                st.status = "Clipboard wiped.".into();
-                drop(st);
+                if clear_clipboard(h) {
+                    KillTimer(h, TIMER_CLIP);
+                    let mut st = lock_state();
+                    st.status = "Clipboard wiped.".into();
+                    drop(st);
+                } else {
+                    // Clipboard temporarily busy: retry in 1s rather than leaving secret behind.
+                    SetTimer(h, TIMER_CLIP, CLIP_RETRY_MS, 0);
+                    let mut st = lock_state();
+                    st.status = "Clipboard busy — retrying wipe...".into();
+                    drop(st);
+                }
                 InvalidateRect(h, null_mut(), 1);
             }
             0
         }
         WM_HOTKEY => {
             let p = GetForegroundWindow();
-            { STATE.lock().unwrap().prior = p; }
+            if p != 0 && p != h {
+                let pid = window_pid(p);
+                let mut st = lock_state();
+                st.prior = p;
+                st.prior_pid = pid;
+            }
             show_secure(h);
             0
         }
@@ -296,7 +365,12 @@ unsafe extern "system" fn secure_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
             let ev = (l as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP {
                 let p = GetForegroundWindow();
-                { STATE.lock().unwrap().prior = p; }
+                if p != 0 && p != h {
+                    let pid = window_pid(p);
+                    let mut st = lock_state();
+                    st.prior = p;
+                    st.prior_pid = pid;
+                }
                 show_secure(h);
             } else if ev == WM_RBUTTONUP {
                 DestroyWindow(h);
@@ -305,11 +379,17 @@ unsafe extern "system" fn secure_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_PAINT => { paint_secure(h); 0 }
         WM_CLOSE => { // hide to tray instead of exiting (store mode exits)
-            { let mut st = STATE.lock().unwrap(); zeroize(&mut st.secret); }
-            if STORE_TARGET.lock().unwrap().is_some() { DestroyWindow(h); } else { ShowWindow(h, SW_HIDE); }
+            { let mut st = lock_state(); zeroize(&mut st.secret); }
+            if lock_store_target().is_some() { DestroyWindow(h); } else { ShowWindow(h, SW_HIDE); }
             0
         }
-        WM_DESTROY => { PostQuitMessage(0); 0 }
+        WM_DESTROY => {
+            { let mut st = lock_state(); zeroize(&mut st.secret); }
+            clear_clipboard(h);
+            KillTimer(h, TIMER_CLIP);
+            PostQuitMessage(0);
+            0
+        }
         _ => DefWindowProcW(h, msg, w, l),
     }
 }
@@ -354,7 +434,10 @@ unsafe fn paint_secure(h: HWND) {
     let b = CreateSolidBrush(BOXBG);
     FillRect(hdc, &boxr, b);
     DeleteObject(b);
-    let len = { STATE.lock().unwrap().secret.len() };
+    let (len, capture_excluded, status) = {
+        let st = lock_state();
+        (st.secret.len(), st.capture_excluded, st.status.clone())
+    };
     let mut dr = boxr;
     dr.left += 14;
     if len == 0 {
@@ -370,9 +453,14 @@ unsafe fn paint_secure(h: HWND) {
     }
 
     SelectObject(hdc, f_body);
-    // capture-exclusion status
-    SetTextColor(hdc, 0x0060_D060); // green
-    let cap = wide("● Capture: EXCLUDED  (WDA_EXCLUDEFROMCAPTURE)");
+    // capture-exclusion status (reflects verified SetWindowDisplayAffinity outcome)
+    let cap = if capture_excluded {
+        SetTextColor(hdc, 0x0060_D060); // green
+        wide("● Capture: EXCLUDED  (WDA_EXCLUDEFROMCAPTURE)")
+    } else {
+        SetTextColor(hdc, 0x0050_50FF); // red
+        wide("● Capture: NOT EXCLUDED (input disabled)")
+    };
     let mut cr = RECT { left: 24, top: 116, right: rc.right - 24, bottom: 140 };
     DrawTextW(hdc, cap.as_ptr(), -1, &mut cr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -385,7 +473,6 @@ unsafe fn paint_secure(h: HWND) {
     let mut hr2 = RECT { left: 24, top: 168, right: rc.right - 24, bottom: 192 };
     DrawTextW(hdc, hint2.as_ptr(), -1, &mut hr2, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-    let status = { STATE.lock().unwrap().status.clone() };
     if !status.is_empty() {
         SetTextColor(hdc, 0x0070_C0F0);
         let sw = wide(&status);
@@ -402,15 +489,16 @@ unsafe fn paint_secure(h: HWND) {
 
 unsafe fn confirm(h: HWND) {
     // store mode: write to the Windows Credential Manager instead of the clipboard
-    let store_target = { STORE_TARGET.lock().unwrap().clone() };
+    let store_target = { lock_store_target().clone() };
     if let Some(name) = store_target {
-        let secret_u16 = { STATE.lock().unwrap().secret.clone() };
+        let mut secret_u16 = { lock_state().secret.clone() };
         if secret_u16.is_empty() { return; }
         let mut bytes = String::from_utf16_lossy(&secret_u16).into_bytes();
+        zeroize(&mut secret_u16);
         let ok = store::write(&name, &bytes);
-        for b in bytes.iter_mut() { *b = 0; }
+        wipe::zeroize_vec_u8(&mut bytes);
         {
-            let mut st = STATE.lock().unwrap();
+            let mut st = lock_state();
             zeroize(&mut st.secret);
             st.status = if ok { format!("Stored '{name}' in Windows Credential Manager.") } else { "Store FAILED.".into() };
         }
@@ -419,14 +507,16 @@ unsafe fn confirm(h: HWND) {
         DestroyWindow(h);
         return;
     }
-    let data: Vec<u16> = {
-        let st = STATE.lock().unwrap();
+    let mut data: Vec<u16> = {
+        let st = lock_state();
         if st.secret.is_empty() { return; }
         let mut d = st.secret.clone();
         d.push(0);
         d
     };
     let bytes = data.len() * 2;
+    let mut copied = false;
+    let mut seq = None;
     let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if mem != 0 {
         let p = GlobalLock(mem) as *mut u16;
@@ -435,64 +525,108 @@ unsafe fn confirm(h: HWND) {
             GlobalUnlock(mem);
             if OpenClipboard(h) != 0 {
                 EmptyClipboard();
-                if SetClipboardData(CF_UNICODETEXT, mem) == 0 { GlobalFree(mem); }
+                if SetClipboardData(CF_UNICODETEXT, mem) != 0 {
+                    wipe::set_clipboard_privacy_markers();
+                    copied = true;
+                } else {
+                    wipe::wipe_and_free_hglobal(mem, bytes);
+                }
                 CloseClipboard();
-                SetTimer(h, TIMER_CLIP, CLIP_CLEAR_MS, 0);
+                if copied {
+                    seq = Some(GetClipboardSequenceNumber());
+                    SetTimer(h, TIMER_CLIP, CLIP_CLEAR_MS, 0);
+                }
             } else {
-                GlobalFree(mem);
+                wipe::wipe_and_free_hglobal(mem, bytes);
             }
         } else {
             GlobalFree(mem);
         }
     }
     // the plaintext copy we built, and the in-memory secret, are wiped now
-    let mut d2 = data;
-    for x in d2.iter_mut() { *x = 0; }
-    let mut st = STATE.lock().unwrap();
+    zeroize(&mut data);
+    let mut st = lock_state();
     zeroize(&mut st.secret);
-    st.status = "Copied. Paste now — clipboard auto-wipes in 20s.".into();
+    if copied {
+        st.clip_seq = seq;
+        st.status = "Copied (history/cloud excluded). Auto-wipes in 20s.".into();
+    } else {
+        st.status = "Clipboard copy FAILED (clipboard busy).".into();
+    }
     drop(st);
     InvalidateRect(h, null_mut(), 1);
 }
 
-unsafe fn clear_clipboard(h: HWND) {
+/// Clear the clipboard only if our secret is still the current entry. Returns
+/// true when cleared or already superseded, false if OpenClipboard failed.
+unsafe fn clear_clipboard(h: HWND) -> bool {
+    let expected = { lock_state().clip_seq };
+    let Some(seq) = expected else {
+        return true;
+    };
+    if GetClipboardSequenceNumber() != seq {
+        lock_state().clip_seq = None;
+        return true;
+    }
     if OpenClipboard(h) != 0 {
-        EmptyClipboard();
+        if GetClipboardSequenceNumber() == seq {
+            EmptyClipboard();
+        }
         CloseClipboard();
+        lock_state().clip_seq = None;
+        true
+    } else {
+        false
     }
 }
 
 // Autofill: type the secret into the window that had focus before SecureKeys,
 // via synthetic Unicode keystrokes (SendInput). No clipboard involved.
 unsafe fn inject_to_prior(h: HWND) {
-    let (mut data, prior) = {
-        let st = STATE.lock().unwrap();
-        (st.secret.clone(), st.prior)
+    let (mut data, prior, prior_pid) = {
+        let st = lock_state();
+        (st.secret.clone(), st.prior, st.prior_pid)
     };
-    if data.is_empty() || prior == 0 {
-        let mut st = STATE.lock().unwrap();
-        st.status = if prior == 0 { "No previous window to type into.".into() } else { "Nothing to type.".into() };
+    if data.is_empty() || prior == 0 || prior == h || IsWindow(prior) == 0 || window_pid(prior) != prior_pid {
+        zeroize(&mut data);
+        let mut st = lock_state();
+        st.status = if prior == 0 || prior == h || IsWindow(prior) == 0 {
+            "No valid previous window to type into.".into()
+        } else {
+            "Nothing to type.".into()
+        };
         drop(st);
         InvalidateRect(h, null_mut(), 1);
         return;
     }
     ShowWindow(h, SW_HIDE);
-    SetForegroundWindow(prior);
+    let fg_ok = SetForegroundWindow(prior) != 0;
     Sleep(120);
+    if !fg_ok || GetForegroundWindow() != prior || IsWindow(prior) == 0 || window_pid(prior) != prior_pid {
+        zeroize(&mut data);
+        let mut st = lock_state();
+        st.status = "Autofill aborted: target window did not keep focus.".into();
+        drop(st);
+        show_secure(h);
+        return;
+    }
     let mut inputs: Vec<INPUT> = Vec::with_capacity(data.len() * 2);
     for &u in &data {
         inputs.push(key_unicode(u, false));
         inputs.push(key_unicode(u, true));
     }
     SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
-    for x in inputs.iter_mut() { x.ki.wScan = 0; }
-    for x in data.iter_mut() { *x = 0; }
-    let mut st = STATE.lock().unwrap();
+    for x in inputs.iter_mut() {
+        std::ptr::write_volatile(&mut x.ki.wScan, 0);
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    zeroize(&mut data);
+    let mut st = lock_state();
     zeroize(&mut st.secret);
     st.status = "Typed into previous app.".into();
 }
 
-unsafe fn create_secure_window(inst: isize, visible: bool) -> HWND {
+unsafe fn create_secure_window(inst: isize, visible: bool) -> (HWND, bool) {
     let cls = wide("SkSecureWnd");
     let wc = WNDCLASSW {
         style: 0, lpfnWndProc: Some(secure_wndproc), cbClsExtra: 0, cbWndExtra: 0,
@@ -508,8 +642,13 @@ unsafe fn create_secure_window(inst: isize, visible: bool) -> HWND {
     let title = wide("SecureKeys");
     let h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.as_ptr(), title.as_ptr(),
         style, x, y, w, hgt, 0, 0, inst, null_mut());
-    SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
-    h
+    if h == 0 {
+        lock_state().capture_excluded = false;
+        return (0, false);
+    }
+    let excluded = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) != 0;
+    lock_state().capture_excluded = excluded;
+    (h, excluded)
 }
 
 unsafe fn add_tray(h: HWND) {
@@ -533,11 +672,16 @@ unsafe fn del_tray(h: HWND) {
     Shell_NotifyIconW(2, &nid); // NIM_DELETE
 }
 
-fn run_app() {
+fn run_app() -> i32 {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(null_mut());
-        let h = create_secure_window(inst, false);
+        let (h, excluded) = create_secure_window(inst, false);
+        if h == 0 || !excluded {
+            if h != 0 { DestroyWindow(h); }
+            eprintln!("ERROR: failed to enable WDA_EXCLUDEFROMCAPTURE; refusing to accept secrets.");
+            return 1;
+        }
         add_tray(h);
         let hk = RegisterHotKey(h, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x53); // 'S'
         println!("SecureKeys is running in the tray.");
@@ -550,19 +694,29 @@ fn run_app() {
         }
         UnregisterHotKey(h, HOTKEY_ID);
         del_tray(h);
-        let mut st = STATE.lock().unwrap();
+        let mut st = lock_state();
         zeroize(&mut st.secret);
+        0
     }
 }
 
 // `store <name>`: open the secure window; Enter writes the secret to the
 // Windows Credential Manager under SecureKeys/<name> (see confirm()).
-fn run_store(name: &str) {
+fn run_store(name: &str) -> i32 {
+    if let Err(msg) = store::validate_name(name) {
+        eprintln!("invalid secret name: {msg}");
+        return 2;
+    }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_PER_MONITOR_AWARE_V2);
-        { *STORE_TARGET.lock().unwrap() = Some(name.to_string()); }
+        { *lock_store_target() = Some(name.to_string()); }
         let inst = GetModuleHandleW(null_mut());
-        let h = create_secure_window(inst, true);
+        let (h, excluded) = create_secure_window(inst, false);
+        if h == 0 || !excluded {
+            if h != 0 { DestroyWindow(h); }
+            eprintln!("ERROR: failed to enable WDA_EXCLUDEFROMCAPTURE; refusing to accept secrets.");
+            return 1;
+        }
         show_secure(h);
         println!("Enter the secret for '{name}' in the secure window (Enter = store, Esc = cancel).");
         let mut msg: MSG = std::mem::zeroed();
@@ -570,8 +724,9 @@ fn run_store(name: &str) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let mut st = STATE.lock().unwrap();
+        let mut st = lock_state();
         zeroize(&mut st.secret);
+        0
     }
 }
 
@@ -579,7 +734,11 @@ fn run_smoke() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(null_mut());
-        let h = create_secure_window(inst, false);
+        let (h, excluded) = create_secure_window(inst, false);
+        if h == 0 {
+            eprintln!("SMOKE FAILED: CreateWindowExW returned null.");
+            std::process::exit(1);
+        }
         add_tray(h);
         let hk = RegisterHotKey(h, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x53);
         // process a few messages, then tear down
@@ -594,13 +753,17 @@ fn run_smoke() {
         UnregisterHotKey(h, HOTKEY_ID);
         del_tray(h);
         DestroyWindow(h);
-        println!("SMOKE OK: window + tray + hotkey({}) initialised and torn down cleanly.",
-            if hk != 0 { "ok" } else { "FAILED" });
+        println!("SMOKE OK: window + tray + hotkey({}) + exclusion({}) initialised and torn down cleanly.",
+            if hk != 0 { "ok" } else { "FAILED" },
+            if excluded { "ok" } else { "FAILED" });
     }
 }
 
 // ================= capture helpers (selftest/demo) =================
 unsafe fn make_dib(mem: isize, w: i32, h: i32) -> (isize, *mut c_void) {
+    if w <= 0 || h <= 0 {
+        return (0, null_mut());
+    }
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -611,37 +774,74 @@ unsafe fn make_dib(mem: isize, w: i32, h: i32) -> (isize, *mut c_void) {
     };
     let mut bits: *mut c_void = null_mut();
     let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+    if dib == 0 || bits.is_null() {
+        if dib != 0 { DeleteObject(dib); }
+        return (0, null_mut());
+    }
     SelectObject(mem, dib);
     (dib, bits)
 }
+const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
+
 unsafe fn read_bits(bits: *mut c_void, w: i32, h: i32) -> Vec<u8> {
-    let n = (w * h * 4) as usize;
+    if bits.is_null() || w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let Some(n) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .filter(|&n| n <= MAX_CAPTURE_BYTES)
+    else {
+        return Vec::new();
+    };
     let mut v = vec![0u8; n];
     std::ptr::copy_nonoverlapping(bits as *const u8, v.as_mut_ptr(), n);
     v
 }
 unsafe fn capture_printwindow(h: HWND) -> (i32, i32, Vec<u8>) {
     let mut rc = RECT::default();
-    GetWindowRect(h, &mut rc);
-    let (w, hgt) = (rc.right - rc.left, rc.bottom - rc.top);
+    if GetWindowRect(h, &mut rc) == 0 {
+        return (0, 0, Vec::new());
+    }
+    let (w, hgt) = (rc.right.saturating_sub(rc.left), rc.bottom.saturating_sub(rc.top));
+    if w <= 0 || hgt <= 0 {
+        return (0, 0, Vec::new());
+    }
     let screen = GetDC(0);
     let mem = CreateCompatibleDC(screen);
     let (dib, bits) = make_dib(mem, w, hgt);
-    PrintWindow(h, mem, PW_RENDERFULLCONTENT);
-    let out = read_bits(bits, w, hgt);
-    DeleteObject(dib); DeleteDC(mem); ReleaseDC(0, screen);
+    let out = if dib != 0 && !bits.is_null() {
+        PrintWindow(h, mem, PW_RENDERFULLCONTENT);
+        read_bits(bits, w, hgt)
+    } else {
+        Vec::new()
+    };
+    if dib != 0 { DeleteObject(dib); }
+    DeleteDC(mem);
+    ReleaseDC(0, screen);
     (w, hgt, out)
 }
 unsafe fn capture_screen_bitblt(h: HWND) -> (i32, i32, Vec<u8>) {
     let mut rc = RECT::default();
-    GetWindowRect(h, &mut rc);
-    let (w, hgt) = (rc.right - rc.left, rc.bottom - rc.top);
+    if GetWindowRect(h, &mut rc) == 0 {
+        return (0, 0, Vec::new());
+    }
+    let (w, hgt) = (rc.right.saturating_sub(rc.left), rc.bottom.saturating_sub(rc.top));
+    if w <= 0 || hgt <= 0 {
+        return (0, 0, Vec::new());
+    }
     let screen = GetDC(0);
     let mem = CreateCompatibleDC(screen);
     let (dib, bits) = make_dib(mem, w, hgt);
-    BitBlt(mem, 0, 0, w, hgt, screen, rc.left, rc.top, SRCCOPY);
-    let out = read_bits(bits, w, hgt);
-    DeleteObject(dib); DeleteDC(mem); ReleaseDC(0, screen);
+    let out = if dib != 0 && !bits.is_null() {
+        BitBlt(mem, 0, 0, w, hgt, screen, rc.left, rc.top, SRCCOPY);
+        read_bits(bits, w, hgt)
+    } else {
+        Vec::new()
+    };
+    if dib != 0 { DeleteObject(dib); }
+    DeleteDC(mem);
+    ReleaseDC(0, screen);
     (w, hgt, out)
 }
 fn frac<F: Fn(u8, u8, u8) -> bool>(bgra: &[u8], pred: F) -> f64 {
@@ -655,12 +855,21 @@ fn is_magenta(b: u8, g: u8, r: u8) -> bool { b > 200 && g < 60 && r > 200 }
 fn is_light(b: u8, g: u8, r: u8) -> bool { b > 180 && g > 180 && r > 180 }
 
 fn write_bmp(path: &str, w: i32, h: i32, bgra: &[u8]) {
-    let row = (w * 3 + 3) & !3;
-    let img = (row * h) as usize;
-    let file = 54 + img;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    let Some(min_bytes) = wu.checked_mul(hu).and_then(|p| p.checked_mul(4)) else { return; };
+    if bgra.len() < min_bytes {
+        return;
+    }
+    let Some(row) = wu.checked_mul(3).and_then(|r| r.checked_add(3)).map(|r| r & !3) else { return; };
+    let Some(img) = row.checked_mul(hu) else { return; };
+    let Some(file) = img.checked_add(54) else { return; };
+    let (Ok(file_u32), Ok(img_u32)) = (u32::try_from(file), u32::try_from(img)) else { return; };
     let mut o = Vec::with_capacity(file);
     o.extend_from_slice(b"BM");
-    o.extend_from_slice(&(file as u32).to_le_bytes());
+    o.extend_from_slice(&file_u32.to_le_bytes());
     o.extend_from_slice(&0u32.to_le_bytes());
     o.extend_from_slice(&54u32.to_le_bytes());
     o.extend_from_slice(&40u32.to_le_bytes());
@@ -669,15 +878,15 @@ fn write_bmp(path: &str, w: i32, h: i32, bgra: &[u8]) {
     o.extend_from_slice(&1u16.to_le_bytes());
     o.extend_from_slice(&24u16.to_le_bytes());
     o.extend_from_slice(&0u32.to_le_bytes());
-    o.extend_from_slice(&(img as u32).to_le_bytes());
+    o.extend_from_slice(&img_u32.to_le_bytes());
     o.extend_from_slice(&2835i32.to_le_bytes());
     o.extend_from_slice(&2835i32.to_le_bytes());
     o.extend_from_slice(&0u32.to_le_bytes());
     o.extend_from_slice(&0u32.to_le_bytes());
-    for y in (0..h).rev() {
-        let mut written = 0;
-        for x in 0..w as usize {
-            let p = (y * w * 4) as usize + x * 4;
+    for y in (0..hu).rev() {
+        let mut written = 0usize;
+        for x in 0..wu {
+            let p = (y * wu + x) * 4;
             o.push(bgra[p]); o.push(bgra[p + 1]); o.push(bgra[p + 2]);
             written += 3;
         }
@@ -767,7 +976,11 @@ fn run_demo(out_dir: &str) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(null_mut());
-        let h = create_secure_window(inst, true);
+        let (h, _excluded) = create_secure_window(inst, true);
+        if h == 0 {
+            eprintln!("demo failed: CreateWindowExW returned null");
+            return;
+        }
         show_secure(h);
         pump(300);
         // type a sample secret in-process via WM_CHAR (what a keystroke would do)
@@ -791,7 +1004,7 @@ fn run_demo(out_dir: &str) {
         println!("secure-input demo (typed secret rendered only as dots):");
         println!("  exclusion OFF : {dots_light:6.2}% light pixels (dots visible, plaintext never drawn) -> demo_masked.bmp");
         println!("  exclusion ON  : {excl_light:6.2}% light pixels (window blank in capture)              -> demo_excluded.bmp");
-        { let mut st = STATE.lock().unwrap(); zeroize(&mut st.secret); }
+        { let mut st = lock_state(); zeroize(&mut st.secret); }
         DestroyWindow(h);
     }
 }
@@ -851,7 +1064,7 @@ fn main() {
         "store" => {
             let name = std::env::args().nth(2).unwrap_or_default();
             if name.is_empty() { eprintln!("usage: securekeys store <name>"); std::process::exit(2); }
-            run_store(&name);
+            std::process::exit(run_store(&name));
         }
         "get" => {
             let name = std::env::args().nth(2).unwrap_or_default();
@@ -865,10 +1078,62 @@ fn main() {
         }
         "list" => std::process::exit(store::run_list()),
         "credtest" => std::process::exit(store::run_credtest()),
-        "" => run_app(),
+        "" => std::process::exit(run_app()),
         other => {
             eprintln!("unknown subcommand: {other}\nusage: securekeys [selftest|demo <dir>|smoke|passkey|passkey-demo|injecttest|verifysig <path>|store <name>|get <name>|list|forget <name>|credtest]");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_input_requires_capture_exclusion_and_rejects_control_del() {
+        let mut st = State {
+            secret: Vec::new(),
+            status: String::new(),
+            prior: 0,
+            prior_pid: 0,
+            capture_excluded: false,
+            clip_seq: None,
+        };
+        // Fail closed when capture exclusion was not established.
+        assert!(!push_secret_char(&mut st, b'a' as u16));
+        assert!(st.secret.is_empty());
+
+        st.capture_excluded = true;
+        // Reject control characters and DEL (0x7F).
+        assert!(!push_secret_char(&mut st, 0x00));
+        assert!(!push_secret_char(&mut st, 0x1F));
+        assert!(!push_secret_char(&mut st, 0x7F));
+        assert!(st.secret.is_empty());
+
+        // Accept printable ASCII and pre-allocate full capacity to avoid heap reallocations.
+        assert!(push_secret_char(&mut st, b'S' as u16));
+        assert!(st.secret.capacity() >= MAX_SECRET_LEN);
+        let ptr = st.secret.as_ptr();
+        for _ in 1..MAX_SECRET_LEN {
+            assert!(push_secret_char(&mut st, b'x' as u16));
+        }
+        assert_eq!(st.secret.as_ptr(), ptr, "secret buffer must not reallocate");
+        assert!(!push_secret_char(&mut st, b'!' as u16), "cap at MAX_SECRET_LEN");
+        zeroize(&mut st.secret);
+        assert!(st.secret.is_empty());
+    }
+
+    #[test]
+    fn read_bits_and_write_bmp_handle_invalid_dimensions_safely() {
+        unsafe {
+            assert!(read_bits(null_mut(), 10, 10).is_empty());
+            assert!(read_bits(1usize as *mut c_void, 0, 10).is_empty());
+            assert!(read_bits(1usize as *mut c_void, -1, 10).is_empty());
+            assert!(read_bits(1usize as *mut c_void, i32::MAX, i32::MAX).is_empty());
+        }
+        // Should return cleanly without panicking on negative or truncated buffers.
+        write_bmp("nonexistent_should_not_write.bmp", -4, 4, &[]);
+        write_bmp("nonexistent_should_not_write.bmp", 4, 4, &[0u8; 4]);
     }
 }
